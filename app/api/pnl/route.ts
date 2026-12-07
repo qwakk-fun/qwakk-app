@@ -14,7 +14,8 @@ import { cachedJsonResponse, createServerCache, type CachedJson } from "@/lib/qw
  *        unrealizedPnlPercent, realizedPnlUqor, unpricedTokens, coverage },
  *        tokens: [{ denom, symbol, decimals, held, bought, sold, buys, sells,
  *        costBasisAmount, costBasisUqor, averageCostQor, unknownCostAmount,
- *        untrackedOutflowAmount, price, valueUqor, unrealizedPnlUqor,
+ *        untrackedOutflowAmount, price: { qorPerToken, poolId, route, source,
+ *        lowLiquidity, maxValueUqor }, valueUqor, valueCapped, unrealizedPnlUqor,
  *        unrealizedPnlPercent, realizedPnlUqor, realizedUnknownAmount,
  *        costCoverage, dust }] }
  * Token amounts are base-unit integer strings, *Uqor fields are signed uqor

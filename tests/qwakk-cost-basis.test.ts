@@ -243,7 +243,7 @@ test("formats signed scaled values and percentages exactly", () => {
   assert.equal(qorPerToken(BigInt(1), BigInt(3), null), null);
 });
 
-test("picks the QOR pool with the deepest QOR reserve per token", () => {
+test("picks the QOR pool holding the most of each token", () => {
   const pools = chooseQorPools([
     { id: "4", tokenA: X, tokenB: QOR, reserveA: u(1), reserveB: u(10) },
     { id: "2", tokenA: QOR, tokenB: X, reserveA: u(500), reserveB: u(5) },
@@ -255,6 +255,11 @@ test("picks the QOR pool with the deepest QOR reserve per token", () => {
   assert.equal(pools.get(X)?.id, "2");
   assert.equal(pools.get(FUSD)?.id, "6", "lowest id on a tie");
   assert.equal(pools.has(FETH), false, "no QOR route");
+  const imbalanced = chooseQorPools([
+    { id: "1", tokenA: FETH, tokenB: QOR, reserveA: "4357462924471", reserveB: "5979604189375" },
+    { id: "9", tokenA: FETH, tokenB: QOR, reserveA: "20000000000000000", reserveB: u(50000) },
+  ]);
+  assert.equal(imbalanced.get(FETH)?.id, "9", "more QOR next to a crumb of fETH does not win");
 
   const healthyFirst = chooseQorPools([
     { id: "1", tokenA: FETH, tokenB: QOR, reserveA: "969699", reserveB: u(900000), lowLiquidity: true },

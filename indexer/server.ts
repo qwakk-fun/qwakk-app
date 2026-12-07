@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { fileURLToPath } from "node:url";
-import { Pool } from "pg";
+import { Pool, type PoolClient } from "pg";
 
 import { catchUpRange, catchUpWithSearch, ensurePoolStored, indexBlockRange, isNotFoundAnswer, resumeAfterPruning, splitPrunedHeights, verifyEventSearch, type ChainLookup } from "./block-sync";
 import { eventValues, isQorAddress, LIQUIDITY_EVENT_TYPES, parseLiquidityEvent, parseSwapEvent, senderTransfers, transactionSender, transfersOf, type ChainEvent, type SenderTransfers } from "./amm-events";
@@ -13,12 +13,14 @@ import {
 import { minTvlFor, quoteRank, resolveTokenInfo, type DenomMetadata } from "./token-registry";
 import { chainGuard, evaluateIndexerHealth, freshStartHeight, healthConfig, lpSnapshotRule, resolveIndexerNetwork, retentionConfig, type SyncState } from "./indexer-config";
 import { positionBalances } from "./positions";
-import { HISTORY_START_KEY, PnlTooLarge, readBankBalances, walletPnl, type WalletPnlDeps } from "./wallet-pnl";
+import { poolPriceCheck, tokenReferences, type PricingPool, type TokenReference } from "./token-pricing";
+import { HISTORY_START_KEY, PnlTooLarge, pricingMinCapacity, readBankBalances, readPricingPools, walletPnl, type WalletPnlDeps } from "./wallet-pnl";
 import { describePointsConfig, loadPointsConfig } from "./points-config";
 import { formatPoints, scoreSeason, type ScoringInput } from "./points-scoring";
 import { loadRewardsConfig } from "./rewards-config";
 import { syncRewardPrograms } from "./rewards-data";
 import { createRewardsApi } from "./rewards-api";
+import { blockSwapSpots, createReservesAtHeight, swapSpotPriceBPerA, type BlockPoolEvent, type SwapSpot } from "./swap-spot";
 
 const configWarnings: string[] = [];
 const { network: NETWORK, warnings: networkWarnings } = resolveIndexerNetwork(process.env);
@@ -111,6 +113,9 @@ async function fetchChainLookup<T>(url: string): Promise<ChainLookup<T>> {
   if (isNotFoundAnswer(response.status, body)) return { status: "missing" };
   throw new Error(`QoreChain request failed with ${response.status}`);
 }
+
+/** Pool reserves at the end of a block, for each swap's post-swap price (indexer/swap-spot.ts). */
+const reservesAtHeight = createReservesAtHeight({ restUrl: REST_URL });
 
 /** indexer_state key listing pool ids whose candles need an opt-in rebuild. */
 const STALE_POOLS_KEY = "stale_candle_pools";
@@ -304,10 +309,14 @@ async function setState(key: string, value: string) {
   );
 }
 
-async function recordCandle(poolId: string, executedAt: Date, price: string, volumeQor: string | null, volumeQuote: string | null) {
+/**
+ * Adds one swap to every candle interval. `price` is the pool price right
+ * after the swap (swaps.spot_price_b_per_a), not its execution price.
+ */
+async function recordCandle(client: PoolClient, poolId: string, executedAt: Date, price: string, volumeQor: string | null, volumeQuote: string | null) {
   for (const [interval, seconds] of Object.entries(CANDLE_INTERVALS)) {
     // Rows written before volume_quote existed only carry volume_qor, which is the quote volume whenever it is set.
-    await db.query(
+    await client.query(
       `INSERT INTO candles (pool_id, interval, start_time, open, high, low, close, volume_qor, volume_quote, transactions)
        VALUES ($1, $2, $3, $4, $4, $4, $4, $5, $6, 1)
        ON CONFLICT (pool_id, interval, start_time) DO UPDATE SET
@@ -360,8 +369,12 @@ async function backfillRolledUpCandles() {
  * Stores a swap with the transfers its sender made in the same transaction
  * outside AMM messages (see senderTransfers). They are kept whatever the
  * points config says, so the fee rule can be retuned without a chain read.
+ * `spot` holds the pool's reserves right after the swap (see blockSpots); the
+ * candle is written at that price. The swap row and its candles commit
+ * together, so a block retried after a failure never leaves a swap without
+ * its candle, and rebuild-candles.ts can lock both tables to rebuild safely.
  */
-async function recordSwap(event: ChainEvent, executedAt: Date, height: number, txHash: string, eventIndex: number, txSender: string | null, transfers: Map<string, SenderTransfers>) {
+async function recordSwap(event: ChainEvent, executedAt: Date, height: number, txHash: string, eventIndex: number, txSender: string | null, transfers: Map<string, SenderTransfers>, spot: SwapSpot | null) {
   const values = eventValues(event);
   const swap = parseSwapEvent(values, txSender);
   if (!swap || !await ensurePool(swap.poolId)) return;
@@ -375,24 +388,40 @@ async function recordSwap(event: ChainEvent, executedAt: Date, height: number, t
   const decimalsB = decimals.get(pool.token_b) ?? null;
   // A swap on a pool with a token of unknown decimals is stored unpriced and writes no candle.
   // When the decimals become known the pool is marked stale (see upsertToken) for an opt-in rebuild.
-  const { price, volumeQor, volumeQuote } = decimalsA === null || decimalsB === null
-    ? { price: null, volumeQor: null, volumeQuote: null }
-    : swapTrade(swap, {
-      tokenA: pool.token_a,
-      tokenB: pool.token_b,
-      decimalsA,
-      decimalsB,
-      qorDecimals: decimals.get("uqor") ?? 6,
-      quoteSide: poolQuoteSide(pool.token_a, pool.token_b),
-    });
-  const inserted = await db.query(
-    `INSERT INTO swaps (tx_hash, event_index, pool_id, height, executed_at, sender, denom_in, amount_in, denom_out, amount_out, price_b_per_a, raw_event,
-       sender_transfers, fee_check_status)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::jsonb, 'checked')
-     ON CONFLICT (tx_hash, event_index) DO NOTHING`,
-    [txHash, eventIndex, swap.poolId, height, executedAt, swap.sender, swap.denomIn, swap.amountIn, swap.denomOut, swap.amountOut, price, values, JSON.stringify(transfersOf(transfers, swap.sender))],
-  );
-  if (inserted.rowCount && price !== null) await recordCandle(swap.poolId, executedAt, price, volumeQor, volumeQuote);
+  const info = decimalsA === null || decimalsB === null ? null : {
+    tokenA: pool.token_a,
+    tokenB: pool.token_b,
+    decimalsA,
+    decimalsB,
+    qorDecimals: decimals.get("uqor") ?? 6,
+    quoteSide: poolQuoteSide(pool.token_a, pool.token_b),
+  };
+  const { price, volumeQor, volumeQuote } = info ? swapTrade(swap, info) : { price: null, volumeQor: null, volumeQuote: null };
+  // A swap missing from the block's spot map (it should not happen) is charted at the fee-adjusted price.
+  const resolved: SwapSpot = spot ?? { reserveA: null, reserveB: null, source: "fee_adjusted" };
+  const fees = { protocolFee: values.protocol_fee ?? null, protocolFeeBps: values.protocol_fee_bps ?? null, feeBps: values.fee_bps ?? null };
+  const spotPrice = info && price !== null ? swapSpotPriceBPerA(resolved, { ...swap, ...fees }, info) : null;
+  const client = await db.connect();
+  try {
+    await client.query("BEGIN");
+    const inserted = await client.query(
+      `INSERT INTO swaps (tx_hash, event_index, pool_id, height, executed_at, sender, denom_in, amount_in, denom_out, amount_out, price_b_per_a, raw_event,
+         sender_transfers, fee_check_status, reserve_a_after, reserve_b_after, spot_price_b_per_a, spot_source)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::jsonb, 'checked', $14, $15, $16, $17)
+       ON CONFLICT (tx_hash, event_index) DO NOTHING`,
+      [txHash, eventIndex, swap.poolId, height, executedAt, swap.sender, swap.denomIn, swap.amountIn, swap.denomOut, swap.amountOut, price, values,
+        JSON.stringify(transfersOf(transfers, swap.sender)), resolved.reserveA, resolved.reserveB, spotPrice, resolved.source],
+    );
+    const chartPrice = spotPrice ?? price;
+    if (inserted.rowCount && chartPrice !== null) await recordCandle(client, swap.poolId, executedAt, chartPrice, volumeQor, volumeQuote);
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    // Hand the error to the pool so a broken connection is discarded, not reused.
+    client.release(error instanceof Error ? error : true);
+    throw error;
+  }
+  client.release();
 }
 
 async function recordLiquidityEvent(event: ChainEvent, executedAt: Date, height: number, txHash: string, eventIndex: number, txSender: string | null) {
@@ -430,13 +459,72 @@ async function readAmmTransactions(height: number) {
   return { timestamp, transactions: found };
 }
 
+const swapKey = (txHash: string, eventIndex: number) => `${txHash}#${eventIndex}`;
+
+/**
+ * Post-swap reserves of every swap in a block, keyed by swapKey. Each pool
+ * with swaps is read once at the block height and its swaps are walked back
+ * from the block-end reserves (indexer/swap-spot.ts). A failed read never
+ * holds the block: its swaps fall back to the fee-adjusted price.
+ */
+async function blockSpots(height: number, transactions: Array<{ txHash: string; events: ChainEvent[] }>) {
+  const byPool = new Map<string, Array<{ position: number; key: string | null; event: BlockPoolEvent }>>();
+  const unscopedLiquidity: number[] = [];
+  let order = 0;
+  const ordered: Array<{ position: number; poolId: string | null; key: string | null; event: BlockPoolEvent }> = [];
+  for (const { txHash, events } of transactions) {
+    for (const [eventIndex, event] of events.entries()) {
+      const values = eventValues(event);
+      if (event.type === "amm_swap") {
+        const swap = parseSwapEvent(values);
+        if (!swap) continue;
+        ordered.push({ position: order++, poolId: swap.poolId, key: swapKey(txHash, eventIndex), event: {
+          kind: "swap", denomIn: swap.denomIn, amountIn: swap.amountIn, denomOut: swap.denomOut, amountOut: swap.amountOut,
+          protocolFee: values.protocol_fee ?? null, protocolFeeBps: values.protocol_fee_bps ?? null, feeBps: values.fee_bps ?? null,
+        } });
+      } else if (event.type && Object.hasOwn(LIQUIDITY_EVENT_TYPES, event.type)) {
+        const poolId = /^\d+$/.test(values.pool_id ?? "") ? values.pool_id : null;
+        // A liquidity event without a pool id could be any pool's.
+        if (poolId === null) unscopedLiquidity.push(order);
+        ordered.push({ position: order++, poolId, key: null, event: { kind: "liquidity" } });
+      }
+    }
+  }
+  for (const entry of ordered) {
+    if (entry.poolId === null) continue;
+    byPool.set(entry.poolId, [...(byPool.get(entry.poolId) ?? []), entry]);
+  }
+  const spots = new Map<string, SwapSpot>();
+  for (const [poolId, entries] of byPool) {
+    if (!entries.some((entry) => entry.event.kind === "swap") || !await ensurePool(poolId)) continue;
+    const pool = (await db.query<{ token_a: string; token_b: string; pool_type: string }>("SELECT token_a, token_b, pool_type FROM pools WHERE id = $1", [poolId])).rows[0];
+    if (!pool) continue;
+    const merged = [...entries, ...unscopedLiquidity.map((position) => ({ position, key: null, event: { kind: "liquidity" } as BlockPoolEvent }))]
+      .sort((a, b) => a.position - b.position);
+    const { spots: poolSpots, read } = await blockSwapSpots({
+      poolId,
+      height,
+      pool: { tokenA: pool.token_a, tokenB: pool.token_b, poolType: pool.pool_type },
+      events: merged.map((entry) => entry.event),
+      reservesAt: reservesAtHeight,
+    });
+    if (read && read.status !== "ok") console.warn(`Pool ${poolId} reserves at block ${height} are unavailable (${read.reason}); its swaps there are charted at the fee-adjusted trade price`);
+    merged.forEach((entry, index) => {
+      const spot = poolSpots[index];
+      if (entry.key && spot) spots.set(entry.key, spot);
+    });
+  }
+  return spots;
+}
+
 async function processBlock(height: number) {
   const { timestamp, transactions } = await readAmmTransactions(height);
+  const spots = await blockSpots(height, transactions);
   for (const { txHash, events } of transactions) {
     const txSender = transactionSender(events);
     const transfers = senderTransfers(events);
     for (const [eventIndex, event] of events.entries()) {
-      if (event.type === "amm_swap") await recordSwap(event, timestamp, height, txHash, eventIndex, txSender, transfers);
+      if (event.type === "amm_swap") await recordSwap(event, timestamp, height, txHash, eventIndex, txSender, transfers, spots.get(swapKey(txHash, eventIndex)) ?? null);
       else if (event.type === "amm_pool_created" || event.type === "amm_liquidity_added" || event.type === "amm_liquidity_removed") {
         await recordLiquidityEvent(event, timestamp, height, txHash, eventIndex, txSender);
       }
@@ -1024,6 +1112,7 @@ function exact<T>(compute: () => T): T | null {
 }
 
 type MarketRowBase = {
+  id: string | number;
   pool_type: string;
   token_a: string;
   token_b: string;
@@ -1038,17 +1127,47 @@ type MarketRowBase = {
   volume_quote_24h: string | null;
 };
 
+type MarketPricing = { pools: Map<string, PricingPool>; references: Map<string, TokenReference> };
+
+/** How long one read of every pool's reserves and last trade serves /markets and /pools/:id. */
+const MARKET_PRICING_TTL_MS = 5_000;
+let marketPricingCache: { expiresAt: number; value: Promise<MarketPricing> } | null = null;
+
+/**
+ * Reference prices across every pool (indexer/token-pricing.ts), the same ones
+ * /pnl values tokens with. Shared for a few seconds, so charts polling
+ * /pools/:id do not reread every pool on each request. A failed read is not kept.
+ */
+function marketPricing(): Promise<MarketPricing> {
+  const now = Date.now();
+  if (marketPricingCache && marketPricingCache.expiresAt > now) return marketPricingCache.value;
+  const value = readPricingPools(pnlDeps.query).then((pools) => ({
+    pools: new Map(pools.map((pool) => [pool.id, pool])),
+    references: tokenReferences(pools, pricingMinCapacity()),
+  }));
+  const entry = { expiresAt: now + MARKET_PRICING_TTL_MS, value };
+  marketPricingCache = entry;
+  value.catch(() => {
+    if (marketPricingCache === entry) marketPricingCache = null;
+  });
+  return value;
+}
+
 /**
  * Pair-agnostic market fields. The quote token is QOR, then fUSD, otherwise
  * token B; prices read as quote per base and volume and TVL are in quote
  * display units. The older B-per-A and QOR-only fields are kept, except that
  * B-per-A prices are withheld (null) while a token's decimals are unknown.
+ * The price is always the pool's own; a pool far from the reference prices
+ * of its tokens is flagged (`price_outlier`) and its TVL values its base side
+ * at the reference price.
  */
-function quoteView(row: MarketRowBase) {
+function quoteView(row: MarketRowBase, pricing: MarketPricing | null) {
   const quoteSide = poolQuoteSide(row.token_a, row.token_b);
   const decimalsA = knownDecimals(row.token_a_decimals);
   const decimalsB = knownDecimals(row.token_b_decimals);
   const quoteDenom = quoteSide === "a" ? row.token_a : row.token_b;
+  const pricingPool = pricing?.pools.get(String(row.id));
   const figures = pairFigures({
     poolType: row.pool_type,
     decimalsA,
@@ -1060,6 +1179,7 @@ function quoteView(row: MarketRowBase) {
     volumeQuote24h: row.volume_quote_24h,
     quoteSide,
     minTvl: minTvlFor(quoteDenom),
+    priceCheck: pricing && pricingPool ? exact(() => poolPriceCheck(pricingPool, pricing.references)) : null,
   });
   return {
     token_a_decimals: decimalsA,
@@ -1086,14 +1206,18 @@ function quoteView(row: MarketRowBase) {
   };
 }
 
-/** Latest trade price, the price 24 hours ago and 24h volumes, shared by the list and the detail query. */
+/**
+ * Latest price, the price 24 hours ago and 24h volumes, shared by the list and
+ * the detail query. Prices are candle closes, which are the pool price right
+ * after a swap (swaps.spot_price_b_per_a), not the swap's execution price.
+ */
 const MARKET_FIGURES_SQL = `
      LEFT JOIN LATERAL (SELECT COUNT(*)::int AS transactions_24h FROM swaps WHERE pool_id = p.id AND executed_at >= NOW() - INTERVAL '24 hours') metrics ON true
      LEFT JOIN LATERAL (
        SELECT SUM(volume_qor) AS volume_qor_24h, SUM(COALESCE(volume_quote, volume_qor)) AS volume_quote_24h
        FROM candles WHERE pool_id = p.id AND interval = '1m' AND start_time >= NOW() - INTERVAL '24 hours'
      ) volume ON true
-     -- Every interval's newest bucket closes on the latest trade; 1h is kept longer than 1m (see retention).
+     -- Every interval's newest bucket closes on the pool price after the latest trade; 1h is kept longer than 1m (see retention).
      LEFT JOIN LATERAL (SELECT close FROM candles WHERE pool_id = p.id AND interval = '1h' ORDER BY start_time DESC LIMIT 1) latest_candle ON true
      -- 1m first. When retention removed the 1m rows, there was no trade from the 1m cutoff to 24 hours ago,
      -- so the last 1h bucket ending by then closes on the same trade.
@@ -1103,7 +1227,7 @@ const MARKET_FIGURES_SQL = `
      ) AS close) earlier_candle ON true`;
 
 async function marketList() {
-  const result = await db.query<MarketRowBase & Record<string, unknown>>(
+  const [result, pricing] = await Promise.all([db.query<MarketRowBase & Record<string, unknown>>(
     `SELECT p.id, p.pool_type, p.status, p.token_a, p.token_b, p.created_height,
             a.symbol AS token_a_symbol, a.decimals AS token_a_decimals, a.image_url AS token_a_image,
             b.symbol AS token_b_symbol, b.decimals AS token_b_decimals, b.image_url AS token_b_image,
@@ -1119,8 +1243,8 @@ async function marketList() {
      LEFT JOIN LATERAL (SELECT * FROM pool_snapshots WHERE pool_id = p.id ORDER BY observed_at DESC LIMIT 1) snapshot ON true
      ${MARKET_FIGURES_SQL}
      ORDER BY snapshot.observed_at DESC NULLS LAST, p.id DESC`,
-  );
-  return result.rows.map((row) => ({ ...row, ...quoteView(row) }));
+  ), marketPricing()]);
+  return result.rows.map((row) => ({ ...row, ...quoteView(row, pricing) }));
 }
 
 type CandleRow = { start_time: Date; open: string; high: string; low: string; close: string; volume_qor: string | null; volume_quote: string | null; transactions: number };
@@ -1145,7 +1269,7 @@ async function poolDetail(poolId: string, interval: string) {
   );
   if (!pool.rowCount) return null;
   const row = pool.rows[0];
-  const quote = quoteView(row);
+  const quote = quoteView(row, await marketPricing());
   const [candles, swaps] = await Promise.all([
     db.query<CandleRow>(
       `SELECT start_time, open, high, low, close, volume_qor, COALESCE(volume_quote, volume_qor) AS volume_quote, transactions

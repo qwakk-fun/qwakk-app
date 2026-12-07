@@ -19,7 +19,7 @@ import { formatBaseAmount, withAssetOverrides } from "../lib/qwakk-assets";
 import { BRAND } from "../lib/brand";
 import { CHART_INTERVAL_LABELS, chartEmptyCopy, type ChartInterval } from "../lib/qwakk-chart";
 import { QUOTE_BLOCK_COPY } from "../lib/qwakk-tx-copy";
-import { formatQuotePrice, isLowLiquidity, lowLiquidityCopy, marketPrice, marketReserves, marketSides, marketVolume, pairLabel, priceUnit, type QuoteMarket } from "../lib/qwakk-market-view";
+import { formatQuotePrice, isLowLiquidity, lowLiquidityNotice, marketPrice, marketReserves, marketSides, marketVolume, pairLabel, priceUnit, type QuoteMarket } from "../lib/qwakk-market-view";
 import { marketPairCandidate, resolvePairParam } from "../lib/qwakk-pair-slug";
 
 type Pool = QuoteMarket & {
@@ -145,6 +145,7 @@ export function PoolDetailView({ poolId, slug, unresolved, pair }: { poolId: str
   const lowLiquidity = isLowLiquidity(pool);
   const tooThinToTrade = lowLiquidity && (pool.low_liquidity_reason === "dust_reserve" || pool.low_liquidity_reason === "empty");
   const latest = lowLiquidity ? null : marketPrice(pool);
+  const notice = lowLiquidityNotice(pool.low_liquidity_reason);
   return <div className="app-shell">
     <QwakkHeader page="pools" />
     <main className="app-main">
@@ -157,13 +158,13 @@ export function PoolDetailView({ poolId, slug, unresolved, pair }: { poolId: str
             <div><span className="kicker">Pool #{pool.id}</span><div className="pool-head-title"><h1>{pairLabel(pool, " / ")}</h1><FavoriteButton favorites={favorites} poolId={pool.id} pair={pairLabel(pool)} /></div></div>
           </div>
           {lowLiquidity
-            ? <div className="pool-head-price"><span className="stat-label">Latest price</span><strong className="is-muted">Not shown</strong><span className="subtle">Too little liquidity</span></div>
+            ? <div className="pool-head-price"><span className="stat-label">Latest price</span><strong className="is-muted">Not shown</strong><span className="subtle">{notice.priceNote}</span></div>
             : <div className="pool-head-price"><span className="stat-label">Latest price</span><strong>{latest === null ? "No swaps yet" : `${formatQuotePrice(latest)} ${quote.symbol}`}</strong><span className="subtle">{priceUnit(pool)}</span></div>}
         </section>
 
         {lowLiquidity && <div className="pool-warning" role="note">
           <AlertTriangle size={16} aria-hidden="true" />
-          <div><b>{tooThinToTrade ? "This pool is too thin to trade" : "Low-liquidity pool"}</b><p>{lowLiquidityCopy(pool.low_liquidity_reason)} Its price is left out of the pool lists until it holds real liquidity.</p></div>
+          <div><b>{notice.heading}</b><p>{notice.detail}</p></div>
         </div>}
 
         <section className="stat-row" aria-label="Pool summary">
@@ -184,7 +185,7 @@ export function PoolDetailView({ poolId, slug, unresolved, pair }: { poolId: str
               </div>
               {/* Same rule as the swap page: a low-liquidity pool's price is not meaningful, so it is not charted. */}
               {lowLiquidity
-                ? <ChartMessage>No chart for this pool: it holds too little to give a meaningful price.</ChartMessage>
+                ? <ChartMessage>{notice.chartNote}</ChartMessage>
                 : candles.length > 0
                   ? <PoolChart candles={candles} interval={detail.interval} unit={priceUnit(pool)} quoteSymbol={quote.symbol} resetKey={`${pool.id}|${detail.interval}`} loading={chartLoading} />
                   : <ChartMessage loading={chartLoading}>{chartLoading ? "Loading the pool chart…" : chartEmptyCopy(chartInterval)}</ChartMessage>}

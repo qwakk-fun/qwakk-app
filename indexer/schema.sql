@@ -291,3 +291,17 @@ CREATE TABLE IF NOT EXISTS reward_allocations (
 );
 
 CREATE INDEX IF NOT EXISTS reward_allocations_address_idx ON reward_allocations (address);
+
+-- Pool price right after each swap, for candles and the headline price
+-- (indexer/swap-spot.ts). price_b_per_a stays the execution price, which
+-- carries the pool fee and slippage and is kept for the trade list, cost basis,
+-- PnL and points. reserve_a_after / reserve_b_after are the pool's reserves
+-- after the swap in base units, read at the swap's block height (NULL for the
+-- fee-adjusted fallback). spot_source is 'reserves', 'block_end' or
+-- 'fee_adjusted'; NULL marks swaps indexed before these columns, which keep
+-- charting at the execution price until indexer/rebuild-candles.ts --spot
+-- fills them. Adding nullable columns rewrites no row.
+ALTER TABLE swaps ADD COLUMN IF NOT EXISTS reserve_a_after NUMERIC;
+ALTER TABLE swaps ADD COLUMN IF NOT EXISTS reserve_b_after NUMERIC;
+ALTER TABLE swaps ADD COLUMN IF NOT EXISTS spot_price_b_per_a NUMERIC;
+ALTER TABLE swaps ADD COLUMN IF NOT EXISTS spot_source TEXT;

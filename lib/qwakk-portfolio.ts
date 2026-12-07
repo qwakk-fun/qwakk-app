@@ -23,6 +23,17 @@ export function tokenValueUqor(amount: string, decimals: number | null, qorPerTo
   return (BigInt(amount) * price * QOR_SCALE) / divisor;
 }
 
+/**
+ * A holding's value never above `maxUqor`, the most QOR its price route can
+ * pay out (the indexer's `price.maxValueUqor`). A missing or unreadable cap
+ * leaves the value as it is.
+ */
+export function capValueUqor(value: bigint | null, maxUqor: string | null | undefined): bigint | null {
+  if (value === null || typeof maxUqor !== "string" || !UNSIGNED.test(maxUqor)) return value;
+  const cap = BigInt(maxUqor);
+  return value > cap ? cap : value;
+}
+
 export type Holding = { denom: string; uqor: bigint | null };
 
 /** The estimated total in uqor, and how many held tokens had no usable price. */

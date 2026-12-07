@@ -5,6 +5,8 @@ import { AlertTriangle, Info, TrendingUp } from "lucide-react";
 import { BRAND } from "../lib/brand";
 import {
   PNL_ERROR_COPY,
+  CAPPED_VALUE_HINT,
+  CAPPED_VALUE_TAG,
   formatPnlPercent,
   formatQor,
   formatQorPerToken,
@@ -81,7 +83,9 @@ function TokenRow({ token, resolve }: { token: PnlToken; resolve: Resolve }) {
     </span>
     <span className="pnl-cell pnl-value">
       <span className="pnl-label">Value</span>
-      {"uqor" in value ? <span className="num">{formatQor(value.uqor)} QOR</span> : <span className="subtle">{value.text}</span>}
+      {"uqor" in value
+        ? <span className="num">{formatQor(value.uqor)} QOR{token.valueCapped && <span className="low-tag" title={CAPPED_VALUE_HINT}>{CAPPED_VALUE_TAG}</span>}</span>
+        : <span className="subtle">{value.text}</span>}
     </span>
     <span className="pnl-cell pnl-unrealized">
       <span className="pnl-label">On what you hold</span>

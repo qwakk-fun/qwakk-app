@@ -9,10 +9,11 @@
  *
  * Rules:
  * - A swap with QOR on one side is valued by its QOR side, exactly.
- * - A swap between two other tokens is valued in QOR through the input
- *   token's QOR pool price at swap time, else the output token's. Without
- *   either the swap's value is unknown: the bought side gets unknown cost and
- *   the sold side gets unknown proceeds. Nothing is guessed.
+ * - A swap between two other tokens is valued in QOR through one side's QOR
+ *   pool price at swap time: the deeper pool on its scarce side when both are
+ *   known (swapValueUqor), else the input token's, else the output token's.
+ *   Without either the swap's value is unknown: the bought side gets unknown
+ *   cost and the sold side gets unknown proceeds. Nothing is guessed.
  * - Buying adds to the position. When the value is unknown the bought units
  *   go into a separate unknown-cost bucket instead of the average.
  * - Selling takes from the known-cost and unknown-cost buckets in proportion
@@ -36,6 +37,9 @@ export const QOR_DECIMALS = 6;
 /** Exact price: `num` uqor per `den` base units of the token. Both positive. */
 export type Ratio = { num: bigint; den: bigint };
 
+/** Reserves of the QOR pool a past price came from, at that time, base units. */
+export type PoolDepth = { tokenReserve: bigint; qorReserve: bigint };
+
 export type CostBasisSwap = {
   denomIn: string;
   amountIn: string;
@@ -45,6 +49,9 @@ export type CostBasisSwap = {
   priceIn?: Ratio | null;
   /** QOR price of denomOut at swap time, only needed when neither side is QOR. */
   priceOut?: Ratio | null;
+  /** Reserves of the pools behind priceIn and priceOut at swap time, when known. */
+  depthIn?: PoolDepth | null;
+  depthOut?: PoolDepth | null;
 };
 
 export type LedgerEntry = {
@@ -139,12 +146,40 @@ function applySell(entry: LedgerEntry, quantity: bigint, proceeds: bigint | null
   entry.realizedUnknownQty += quantity - covered + fromUnknown;
 }
 
-/** QOR value of a swap: its QOR side, else the input or output token at its swap-time QOR price. */
+function capped(value: bigint, depth: PoolDepth | null | undefined) {
+  return depth && depth.qorReserve < value ? depth.qorReserve : value;
+}
+
+/**
+ * QOR value of a swap: its QOR side, else one side at its swap-time QOR
+ * price, never above the QOR that side's pool held then.
+ *
+ * With both sides priced and both pools' reserves known, the side whose pool
+ * was deeper on its scarce side wins: each pool's token reserve is valued at
+ * the price the OTHER side implies (the swap itself is the exchange rate), and
+ * the smaller of that and its QOR reserve is its depth. A pool holding a crumb
+ * of the token against a lot of QOR is shallow under that test, so its price
+ * cannot set the value of a swap made elsewhere. Otherwise the input side
+ * comes first, as before.
+ */
 export function swapValueUqor(swap: CostBasisSwap): bigint | null {
   if (swap.denomIn === QOR_DENOM) return amount(swap.amountIn);
   if (swap.denomOut === QOR_DENOM) return amount(swap.amountOut);
-  if (isRatio(swap.priceIn)) return valueInUqor(amount(swap.amountIn), swap.priceIn);
-  if (isRatio(swap.priceOut)) return valueInUqor(amount(swap.amountOut), swap.priceOut);
+  const amountIn = amount(swap.amountIn);
+  const amountOut = amount(swap.amountOut);
+  const valueIn = isRatio(swap.priceIn) ? valueInUqor(amountIn, swap.priceIn) : null;
+  const valueOut = isRatio(swap.priceOut) ? valueInUqor(amountOut, swap.priceOut) : null;
+  if (valueIn !== null && valueOut !== null && swap.depthIn && swap.depthOut && amountIn > ZERO && amountOut > ZERO) {
+    const scarce = (depth: PoolDepth, impliedValue: bigint, traded: bigint) => {
+      const tokenSide = (depth.tokenReserve * impliedValue) / traded;
+      return tokenSide < depth.qorReserve ? tokenSide : depth.qorReserve;
+    };
+    const depthIn = scarce(swap.depthIn, valueOut, amountIn);
+    const depthOut = scarce(swap.depthOut, valueIn, amountOut);
+    return depthOut > depthIn ? capped(valueOut, swap.depthOut) : capped(valueIn, swap.depthIn);
+  }
+  if (valueIn !== null) return capped(valueIn, swap.depthIn);
+  if (valueOut !== null) return capped(valueOut, swap.depthOut);
   return null;
 }
 
@@ -190,9 +225,14 @@ export function pnlPercent(pnl: bigint, cost: bigint) {
 
 export type TokenPrice = {
   ratio: Ratio;
+  /** First pool of the route. */
   poolId: string;
+  /** Every pool from the token to QOR (indexer/token-pricing.ts). Defaults to [poolId]. */
+  route?: string[];
   source: "last_trade" | "spot";
   lowLiquidity: boolean;
+  /** The most uqor the route can pay out: no holding is valued above it. Null or absent: no cap. */
+  maxValueUqor?: bigint | null;
 };
 
 export type TokenMeta = { symbol: string | null; decimals: number | null };
@@ -221,9 +261,19 @@ export type TokenPnl = {
    * The current QOR price, for display. With lowLiquidity true it comes from a pool the markets
    * page flags as low liquidity and is NOT used: valueUqor and unrealizedPnlUqor are null.
    */
-  price: { qorPerToken: string | null; poolId: string; source: "last_trade" | "spot"; lowLiquidity: boolean } | null;
-  /** Whole held balance at the current price, uqor. Null without a usable price. */
+  price: {
+    qorPerToken: string | null;
+    poolId: string;
+    route: string[];
+    source: "last_trade" | "spot";
+    lowLiquidity: boolean;
+    /** No holding of this token is valued above this many uqor (what its price route can pay out). */
+    maxValueUqor: string | null;
+  } | null;
+  /** Whole held balance at the current price, capped at price.maxValueUqor, uqor. Null without a usable price. */
   valueUqor: string | null;
+  /** True when valueUqor was capped at price.maxValueUqor. */
+  valueCapped: boolean;
   /** Value minus cost of the known-cost part only, uqor. Null without a price or known-cost holdings. */
   unrealizedPnlUqor: string | null;
   unrealizedPnlPercent: string | null;
@@ -305,8 +355,12 @@ export function valuePortfolio(input: {
     // low-liquidity pool's price is shown (price.lowLiquidity) but never used to value anything.
     const shown = meta.decimals === null ? undefined : input.prices.get(denom);
     const price = shown && !shown.lowLiquidity ? shown : undefined;
-    const value = price && held > ZERO ? valueInUqor(held, price.ratio) : price ? ZERO : null;
-    const knownValue = price ? valueInUqor(knownHeld, price.ratio) : null;
+    const marked = price && held > ZERO ? valueInUqor(held, price.ratio) : price ? ZERO : null;
+    const cap = price?.maxValueUqor ?? null;
+    const valueCapped = marked !== null && cap !== null && marked > cap;
+    const value = valueCapped ? cap : marked;
+    // A capped value is shared out pro rata, so the known-cost part never reads above the cap either.
+    const knownValue = !price ? null : valueCapped ? ((value as bigint) * knownHeld) / held : valueInUqor(knownHeld, price.ratio);
     const unrealized = knownValue !== null && knownHeld > ZERO ? knownValue - knownCost : null;
     const tokenCoverage = coverageOf(knownHeld, unknownHeld, entry.realizedQty, entry.realizedUnknownQty);
 
@@ -334,8 +388,16 @@ export function valuePortfolio(input: {
       averageCostQor: knownHeld > ZERO ? qorPerToken(knownCost, knownHeld, meta.decimals) : null,
       unknownCostAmount: unknownHeld.toString(),
       untrackedOutflowAmount: untrackedOutflow.toString(),
-      price: shown ? { qorPerToken: qorPerToken(shown.ratio.num, shown.ratio.den, meta.decimals), poolId: shown.poolId, source: shown.source, lowLiquidity: shown.lowLiquidity } : null,
+      price: shown ? {
+        qorPerToken: qorPerToken(shown.ratio.num, shown.ratio.den, meta.decimals),
+        poolId: shown.poolId,
+        route: shown.route ?? [shown.poolId],
+        source: shown.source,
+        lowLiquidity: shown.lowLiquidity,
+        maxValueUqor: shown.maxValueUqor === null || shown.maxValueUqor === undefined ? null : shown.maxValueUqor.toString(),
+      } : null,
       valueUqor: value === null ? null : value.toString(),
+      valueCapped,
       unrealizedPnlUqor: unrealized === null ? null : unrealized.toString(),
       unrealizedPnlPercent: unrealized === null ? null : pnlPercent(unrealized, knownCost),
       realizedPnlUqor: entry.realizedPnl.toString(),
@@ -378,29 +440,31 @@ export type QorPoolRow = {
 };
 
 /**
- * The QOR pool that prices each token: among the pools pairing it with QOR,
- * a pool that is not low liquidity first, then the one holding the most QOR
- * in its latest snapshot (lowest id on a tie). Pools without a snapshot count
- * as empty.
+ * The QOR pool that prices each token at past swaps: among the pools pairing
+ * it with QOR, a pool that is not low liquidity first, then the one holding
+ * the most of the token in its latest snapshot (lowest id on a tie). Depth is
+ * counted in the token, not in QOR, so a pool holding a crumb of the token
+ * against a lot of QOR never wins on its QOR (indexer/token-pricing.ts).
+ * Pools without a snapshot count as empty.
  */
 export function chooseQorPools(pools: QorPoolRow[]) {
-  const chosen = new Map<string, { pool: QorPoolRow; qorReserve: bigint }>();
-  const better = (pool: QorPoolRow, qorReserve: bigint, current: { pool: QorPoolRow; qorReserve: bigint }) => {
+  const chosen = new Map<string, { pool: QorPoolRow; tokenReserve: bigint }>();
+  const better = (pool: QorPoolRow, tokenReserve: bigint, current: { pool: QorPoolRow; tokenReserve: bigint }) => {
     const healthy = pool.lowLiquidity !== true;
     const currentHealthy = current.pool.lowLiquidity !== true;
     if (healthy !== currentHealthy) return healthy;
-    if (qorReserve !== current.qorReserve) return qorReserve > current.qorReserve;
+    if (tokenReserve !== current.tokenReserve) return tokenReserve > current.tokenReserve;
     return Number(pool.id) < Number(current.pool.id);
   };
   for (const pool of pools) {
     const qorSide = pool.tokenA === QOR_DENOM ? "a" : pool.tokenB === QOR_DENOM ? "b" : null;
     if (!qorSide || pool.tokenA === pool.tokenB) continue;
     const token = qorSide === "a" ? pool.tokenB : pool.tokenA;
-    const raw = qorSide === "a" ? pool.reserveA : pool.reserveB;
-    const qorReserve = DIGITS.test(raw ?? "") ? BigInt(raw as string) : ZERO;
+    const raw = qorSide === "a" ? pool.reserveB : pool.reserveA;
+    const tokenReserve = DIGITS.test(raw ?? "") ? BigInt(raw as string) : ZERO;
     const current = chosen.get(token);
-    if (!current || better(pool, qorReserve, current)) {
-      chosen.set(token, { pool, qorReserve });
+    if (!current || better(pool, tokenReserve, current)) {
+      chosen.set(token, { pool, tokenReserve });
     }
   }
   return new Map([...chosen].map(([token, { pool }]) => [token, pool]));

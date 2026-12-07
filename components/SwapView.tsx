@@ -23,7 +23,7 @@ import { usePoolDetail } from "./usePoolDetail";
 import { useWalletBalances } from "./useWalletBalances";
 import { formatBaseAmount, formatVisibleAmount, toBaseAmount } from "../lib/qwakk-assets";
 import { CHART_INTERVAL_LABELS, chartEmptyCopy, type ChartInterval } from "../lib/qwakk-chart";
-import { formatQuotePrice, isLowLiquidity, localLiquidityReason, lowLiquidityCopy, marketChange, marketPrice, marketSides, marketVolume, priceUnit, type QuoteMarket } from "../lib/qwakk-market-view";
+import { formatQuotePrice, isLowLiquidity, localLiquidityReason, lowLiquidityCopy, lowLiquidityNotice, marketChange, marketPrice, marketSides, marketVolume, priceUnit, type QuoteMarket } from "../lib/qwakk-market-view";
 import { DEFAULT_SLIPPAGE_BPS, IMPACT_WARN_BPS, NETWORK_FEE_RESERVE_UQOR, SLIPPAGE_PRESETS_BPS, SLIPPAGE_WARN_BPS, coversSpend, parseSlippagePercent, quoteKey, requoteDecision, requoteExactOutDecision, type SwapQuote } from "../lib/qwakk-quote";
 import { QUOTE_BLOCK_COPY, QUOTE_FAILURE_COPY, QUOTE_ZERO_OUT_COPY, assetDecimalsUnknownCopy } from "../lib/qwakk-tx-copy";
 import { MARKET_RANGES, MARKET_RANGE_LABELS, formatChange, formatUsdPrice, type MarketRange } from "../lib/qor-price";
@@ -693,7 +693,7 @@ export function SwapView({ pair }: { pair?: string }) {
               : !selectedId
                 ? <ChartMessage>Pick a pool to see its price chart.</ChartMessage>
                 : chartPoolLow
-                  ? <ChartMessage>No chart for this pool: it holds too little to give a meaningful price.</ChartMessage>
+                  ? <ChartMessage>{lowLiquidityNotice(selectedLowReason ?? pairMarket?.low_liquidity_reason).chartNote}</ChartMessage>
                   : poolChart.candles.length > 0 && poolChart.interval
                     // While another interval loads, the last one stays on screen, dimmed.
                     ? <PoolChart candles={poolChart.candles} interval={poolChart.interval} unit={poolChart.pool ? priceUnit(poolChart.pool) : "pool price"} quoteSymbol={chartSides?.quote.symbol ?? ""} resetKey={`${selectedId}|${poolChart.interval}`} loading={poolChart.state === "loading"} />

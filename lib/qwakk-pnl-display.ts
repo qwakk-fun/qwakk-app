@@ -10,9 +10,14 @@ import { formatVisibleAmount } from "./qwakk-assets";
  */
 
 export type PnlCoverage = "complete" | "partial" | "none";
+
+/** Tag on a value capped at what its pool can pay out, and the plain reason behind it. */
+export const CAPPED_VALUE_TAG = "Pool payout cap";
+export const CAPPED_VALUE_HINT = "Valued at what the pool can pay out for it, which is less than price times amount.";
 export type PnlTone = "up" | "down" | "flat";
 
-export type PnlPrice = { qorPerToken: string | null; poolId: string; source: string; lowLiquidity: boolean };
+/** `maxValueUqor`: no holding of the token is worth more than this (what its price route can pay out). Null: no cap. */
+export type PnlPrice = { qorPerToken: string | null; poolId: string; source: string; lowLiquidity: boolean; maxValueUqor?: string | null };
 
 export type PnlToken = {
   denom: string;
@@ -30,6 +35,8 @@ export type PnlToken = {
   untrackedOutflowAmount: string;
   price: PnlPrice | null;
   valueUqor: string | null;
+  /** valueUqor was capped at price.maxValueUqor: less than price times amount. */
+  valueCapped?: boolean;
   unrealizedPnlUqor: string | null;
   unrealizedPnlPercent: string | null;
   realizedPnlUqor: string;
@@ -93,7 +100,8 @@ function parsePrice(value: unknown): PnlPrice | null | undefined {
   if (value === null) return null;
   const price = value as Partial<PnlPrice> | undefined;
   if (!price || typeof price !== "object" || !isDecimalOrNull(price.qorPerToken ?? null)) return undefined;
-  return { qorPerToken: price.qorPerToken ?? null, poolId: String(price.poolId ?? ""), source: String(price.source ?? ""), lowLiquidity: price.lowLiquidity === true };
+  const maxValueUqor = isUnsigned(price.maxValueUqor) ? price.maxValueUqor : null;
+  return { qorPerToken: price.qorPerToken ?? null, poolId: String(price.poolId ?? ""), source: String(price.source ?? ""), lowLiquidity: price.lowLiquidity === true, maxValueUqor };
 }
 
 function parseToken(value: unknown): PnlToken | null {
@@ -121,6 +129,7 @@ function parseToken(value: unknown): PnlToken | null {
     untrackedOutflowAmount: token.untrackedOutflowAmount as string,
     price,
     valueUqor: token.valueUqor,
+    valueCapped: token.valueCapped === true,
     unrealizedPnlUqor: token.unrealizedPnlUqor,
     unrealizedPnlPercent: token.unrealizedPnlPercent,
     realizedPnlUqor: token.realizedPnlUqor,

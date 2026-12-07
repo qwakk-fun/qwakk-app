@@ -6,10 +6,11 @@
  */
 
 import {
-  buildLedger, chooseQorPools, historicalRatio, historyWindow, isRatio, qorPoolLowLiquidity, ratioFromReserves, ratioFromTrade, valuePortfolio, QOR_DENOM,
-  type CostBasisSwap, type Ratio, type TokenMeta, type TokenPrice,
+  buildLedger, chooseQorPools, historicalRatio, historyWindow, qorPoolLowLiquidity, valuePortfolio, QOR_DENOM,
+  type CostBasisSwap, type PoolDepth, type Ratio, type TokenMeta, type TokenPrice,
 } from "./cost-basis";
 import { knownDecimals } from "./market-math";
+import { minQorCapacityUqor, poolPriceCheck, tokenReferences, lastTradePoolRatio, type PricingPool } from "./token-pricing";
 import { minTvlFor } from "./token-registry";
 
 /** indexer_state key holding the first block a fresh database indexed. Older databases do not have it. */
@@ -54,6 +55,51 @@ export async function readBankBalances(restUrl: string, address: string) {
   return balances;
 }
 
+/**
+ * Every pool with its latest reserve snapshot, its price after the last trade
+ * and token decimals, as indexer/token-pricing.ts reads them. Shared by /pnl and the markets
+ * routes, so both value tokens from the same reference prices.
+ */
+export async function readPricingPools(query: SqlQuery): Promise<PricingPool[]> {
+  const result = await query<{
+    id: string; pool_type: string; token_a: string; token_b: string; decimals_a: number | string | null; decimals_b: number | string | null;
+    reserve_a: string | null; reserve_b: string | null; denom_in: string | null; amount_in: string | null; denom_out: string | null; amount_out: string | null;
+    reserve_a_after: string | null; reserve_b_after: string | null;
+  }>(
+    `SELECT p.id::text, p.pool_type, p.token_a, p.token_b, a.decimals AS decimals_a, b.decimals AS decimals_b,
+            snapshot.reserve_a::text, snapshot.reserve_b::text, t.denom_in, t.amount_in::text, t.denom_out, t.amount_out::text,
+            t.reserve_a_after::text, t.reserve_b_after::text
+     FROM pools p
+     LEFT JOIN tokens a ON a.denom = p.token_a
+     LEFT JOIN tokens b ON b.denom = p.token_b
+     LEFT JOIN LATERAL (SELECT reserve_a, reserve_b FROM pool_snapshots WHERE pool_id = p.id ORDER BY observed_at DESC LIMIT 1) snapshot ON true
+     LEFT JOIN LATERAL (SELECT denom_in, amount_in, denom_out, amount_out, reserve_a_after, reserve_b_after FROM swaps WHERE pool_id = p.id ORDER BY executed_at DESC, id DESC LIMIT 1) t ON true
+     WHERE p.token_a <> p.token_b`,
+  );
+  return result.rows.map((row) => ({
+    id: row.id,
+    poolType: row.pool_type || "constant_product",
+    tokenA: row.token_a,
+    tokenB: row.token_b,
+    decimalsA: knownDecimals(row.decimals_a),
+    decimalsB: knownDecimals(row.decimals_b),
+    reserveA: row.reserve_a,
+    reserveB: row.reserve_b,
+    tradeBPerA: row.denom_in && row.amount_in && row.denom_out && row.amount_out
+      ? lastTradePoolRatio(
+        { tokenA: row.token_a, tokenB: row.token_b, poolType: row.pool_type || "constant_product" },
+        { denomIn: row.denom_in, amountIn: row.amount_in, denomOut: row.denom_out, amountOut: row.amount_out },
+        { reserveA: row.reserve_a_after, reserveB: row.reserve_b_after },
+      )
+      : null,
+  }));
+}
+
+/** The smallest QOR a reference route must be able to pay out: half of QOR's minimum pool TVL. */
+export function pricingMinCapacity() {
+  return minQorCapacityUqor(minTvlFor(QOR_DENOM));
+}
+
 async function pnlHistory(deps: WalletPnlDeps) {
   // State keys are read one after another so a /pnl request holds few pool
   // connections at once and block ingestion is not starved.
@@ -88,20 +134,14 @@ async function pnlHistory(deps: WalletPnlDeps) {
  * exact out); balances are read live from the bank module.
  */
 export async function walletPnl(address: string, deps: WalletPnlDeps) {
-  const [swaps, balances, qorPools, history, tokens] = await Promise.all([
+  const [swaps, balances, pricingPools, history, tokens] = await Promise.all([
     deps.query<{ executed_at: string; denom_in: string; amount_in: string; denom_out: string; amount_out: string }>(
       `SELECT executed_at::text, denom_in, amount_in::text, denom_out, amount_out::text
        FROM swaps WHERE sender = $1 ORDER BY height ASC, id ASC LIMIT $2`,
       [address, PNL_MAX_SWAPS + 1],
     ),
     deps.bankBalances(address),
-    deps.query<{ id: string; pool_type: string; token_a: string; token_b: string; reserve_a: string | null; reserve_b: string | null }>(
-      `SELECT p.id::text, p.pool_type, p.token_a, p.token_b, snapshot.reserve_a::text, snapshot.reserve_b::text
-       FROM pools p
-       LEFT JOIN LATERAL (SELECT reserve_a, reserve_b FROM pool_snapshots WHERE pool_id = p.id ORDER BY observed_at DESC LIMIT 1) snapshot ON true
-       WHERE (p.token_a = $1 OR p.token_b = $1) AND p.token_a <> p.token_b`,
-      [QOR_DENOM],
-    ),
+    readPricingPools(deps.query),
     pnlHistory(deps),
     // Every token row: the table is small, and pool liquidity needs both sides' decimals.
     deps.query<{ denom: string; symbol: string; decimals: number | null }>("SELECT denom, symbol, decimals FROM tokens"),
@@ -109,7 +149,8 @@ export async function walletPnl(address: string, deps: WalletPnlDeps) {
   if (swaps.rows.length > PNL_MAX_SWAPS) throw new PnlTooLarge();
 
   const meta = new Map<string, TokenMeta>(tokens.rows.map((row) => [row.denom, { symbol: row.symbol, decimals: knownDecimals(row.decimals) }]));
-  const poolType = new Map(qorPools.rows.map((row) => [row.id, row.pool_type]));
+  const qorPools = pricingPools.filter((pool) => pool.tokenA === QOR_DENOM || pool.tokenB === QOR_DENOM);
+  const poolType = new Map(qorPools.map((pool) => [pool.id, pool.poolType]));
   /** The markets page's low-liquidity rule for a QOR pool at the given reserves. */
   const lowLiquidityAt = (poolId: string, tokenA: string, tokenB: string, reserveA: string | null, reserveB: string | null) => qorPoolLowLiquidity({
     poolType: poolType.get(poolId) ?? "constant_product",
@@ -121,13 +162,19 @@ export async function walletPnl(address: string, deps: WalletPnlDeps) {
     decimalsB: meta.get(tokenB)?.decimals ?? null,
     minTvl: minTvlFor(QOR_DENOM),
   });
-  const pools = chooseQorPools(qorPools.rows.map((row) => ({
-    id: row.id,
-    tokenA: row.token_a,
-    tokenB: row.token_b,
-    reserveA: row.reserve_a,
-    reserveB: row.reserve_b,
-    lowLiquidity: lowLiquidityAt(row.id, row.token_a, row.token_b, row.reserve_a, row.reserve_b),
+  // Reference routes across all pools (indexer/token-pricing.ts): current prices, and which pools are outliers today.
+  const references = tokenReferences(pricingPools, pricingMinCapacity());
+  // A QOR pool whose price is far from its token's reference today (the reference set by a deeper route)
+  // prices nothing, not even past swaps: its history cannot be told apart from the imbalance it shows now.
+  const outliers = new Set(qorPools.filter((pool) => poolPriceCheck(pool, references).outlier).map((pool) => pool.id));
+  // The QOR pool that prices each token at past swaps.
+  const pools = chooseQorPools(qorPools.map((pool) => ({
+    id: pool.id,
+    tokenA: pool.tokenA,
+    tokenB: pool.tokenB,
+    reserveA: pool.reserveA,
+    reserveB: pool.reserveB,
+    lowLiquidity: outliers.has(pool.id) || lowLiquidityAt(pool.id, pool.tokenA, pool.tokenB, pool.reserveA, pool.reserveB),
   })));
   const denoms = new Set<string>([...balances.keys(), ...swaps.rows.flatMap((row) => [row.denom_in, row.denom_out])]);
   denoms.add(QOR_DENOM);
@@ -139,21 +186,14 @@ export async function walletPnl(address: string, deps: WalletPnlDeps) {
     if (row.denom_in === QOR_DENOM || row.denom_out === QOR_DENOM) continue;
     for (const denom of [row.denom_in, row.denom_out]) {
       const pool = pools.get(denom);
-      if (!pool) continue;
+      if (!pool || outliers.has(pool.id)) continue;
       const key = lookupKey(pool.id, row.executed_at);
       if (!lookups.has(key) && lookups.size < PNL_MAX_PRICE_LOOKUPS) lookups.set(key, { poolId: pool.id, at: row.executed_at });
     }
   }
 
-  const relevantPools = [...denoms].flatMap((denom) => pools.get(denom)?.id ?? []);
-  const [latestTrades, pastPrices] = await Promise.all([
-    deps.query<{ pool_id: string; denom_in: string | null; amount_in: string | null; denom_out: string | null; amount_out: string | null }>(
-      `SELECT q.id::text AS pool_id, t.denom_in, t.amount_in::text, t.denom_out, t.amount_out::text
-       FROM unnest($1::bigint[]) AS q(id)
-       LEFT JOIN LATERAL (SELECT denom_in, amount_in, denom_out, amount_out FROM swaps WHERE pool_id = q.id ORDER BY executed_at DESC, id DESC LIMIT 1) t ON true`,
-      [relevantPools],
-    ),
-    lookups.size ? deps.query<{
+  const pastPrices = lookups.size
+    ? await deps.query<{
       pool_id: string; at: string; denom_in: string | null; amount_in: string | null; denom_out: string | null; amount_out: string | null;
       reserve_a: string | null; reserve_b: string | null; snapshot_newer: boolean | null;
     }>(
@@ -170,48 +210,60 @@ export async function walletPnl(address: string, deps: WalletPnlDeps) {
          WHERE pool_id = q.pool_id AND observed_at <= q.at_text::timestamptz ORDER BY observed_at DESC LIMIT 1
        ) sn ON true`,
       [[...lookups.values()].map((lookup) => lookup.poolId), [...lookups.values()].map((lookup) => lookup.at)],
-    ) : Promise.resolve({ rows: [] }),
-  ]);
+    )
+    : { rows: [] };
 
   const trade = (row: { denom_in: string | null; amount_in: string | null; denom_out: string | null; amount_out: string | null }) =>
     row.denom_in && row.amount_in && row.denom_out && row.amount_out ? { denomIn: row.denom_in, amountIn: row.amount_in, denomOut: row.denom_out, amountOut: row.amount_out } : null;
 
   const past = new Map(pastPrices.rows.map((row) => [lookupKey(row.pool_id, row.at), row]));
-  const pastRatio = (denom: string, at: string): Ratio | null => {
+  const pastPrice = (denom: string, at: string): { ratio: Ratio; depth: PoolDepth | null } | null => {
     const pool = pools.get(denom);
-    const row = pool ? past.get(lookupKey(pool.id, at)) : undefined;
+    const row = pool && !outliers.has(pool.id) ? past.get(lookupKey(pool.id, at)) : undefined;
     if (!pool || !row) return null;
     const reserves = row.reserve_a !== null && row.reserve_b !== null ? { tokenA: pool.tokenA, tokenB: pool.tokenB, reserveA: row.reserve_a, reserveB: row.reserve_b } : null;
     // The pool must not have been low liquidity at that time, judged on its last snapshot then.
     // Without a snapshot nothing can tell, so the price stays unknown.
     const usable = reserves !== null && !lowLiquidityAt(pool.id, pool.tokenA, pool.tokenB, reserves.reserveA, reserves.reserveB);
-    return historicalRatio(denom, trade(row), reserves, row.snapshot_newer === true, usable);
+    const ratio = historicalRatio(denom, trade(row), reserves, row.snapshot_newer === true, usable);
+    if (!ratio || !reserves) return null;
+    const qorIsA = pool.tokenA === QOR_DENOM;
+    const depth = /^\d+$/.test(reserves.reserveA) && /^\d+$/.test(reserves.reserveB)
+      ? { tokenReserve: BigInt(qorIsA ? reserves.reserveB : reserves.reserveA), qorReserve: BigInt(qorIsA ? reserves.reserveA : reserves.reserveB) }
+      : null;
+    return { ratio, depth };
   };
 
   const replay: CostBasisSwap[] = swaps.rows.map((row) => {
     const crossPair = row.denom_in !== QOR_DENOM && row.denom_out !== QOR_DENOM;
+    const priceIn = crossPair ? pastPrice(row.denom_in, row.executed_at) : null;
+    const priceOut = crossPair ? pastPrice(row.denom_out, row.executed_at) : null;
     return {
       denomIn: row.denom_in,
       amountIn: row.amount_in,
       denomOut: row.denom_out,
       amountOut: row.amount_out,
-      priceIn: crossPair ? pastRatio(row.denom_in, row.executed_at) : null,
-      priceOut: crossPair ? pastRatio(row.denom_out, row.executed_at) : null,
+      priceIn: priceIn?.ratio ?? null,
+      priceOut: priceOut?.ratio ?? null,
+      depthIn: priceIn?.depth ?? null,
+      depthOut: priceOut?.depth ?? null,
     };
   });
 
-  // Current price: the pool's last trade, else its reserves, as on the markets page.
-  const lastTrade = new Map(latestTrades.rows.map((row) => [row.pool_id, trade(row)]));
+  // Current price: the token's reference route. A token without one shows its best thin route
+  // as low liquidity, which values nothing (valuePortfolio).
   const prices = new Map<string, TokenPrice>();
   for (const denom of denoms) {
-    const pool = pools.get(denom);
-    if (!pool) continue;
-    const reserves = { tokenA: pool.tokenA, tokenB: pool.tokenB, reserveA: pool.reserveA, reserveB: pool.reserveB };
-    const fromTrade = ratioFromTrade(denom, lastTrade.get(pool.id) ?? null);
-    const ratio = fromTrade ?? ratioFromReserves(denom, reserves);
-    if (!isRatio(ratio)) continue;
-    // A low-liquidity pool's price is reported for display but never values anything (valuePortfolio).
-    prices.set(denom, { ratio, poolId: pool.id, source: fromTrade ? "last_trade" : "spot", lowLiquidity: pool.lowLiquidity !== false });
+    const route = references.get(denom)?.shown;
+    if (!route) continue;
+    prices.set(denom, {
+      ratio: route.ratio,
+      poolId: route.poolIds[0],
+      route: route.poolIds,
+      source: route.source,
+      lowLiquidity: route.thin,
+      maxValueUqor: route.qorCapacity,
+    });
   }
 
   const { tokens: pnlTokens, totals } = valuePortfolio({ ledger: buildLedger(replay), balances, prices, meta });

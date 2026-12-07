@@ -305,21 +305,43 @@ export function dustThreshold(decimals: number) {
   return millionth > BigInt(1000) ? millionth : BigInt(1000);
 }
 
-export type LiquidityStatus = { lowLiquidity: boolean; reason: "unknown_decimals" | "empty" | "dust_reserve" | "below_min_tvl" | null };
+export type LiquidityStatus = { lowLiquidity: boolean; reason: "unknown_decimals" | "empty" | "dust_reserve" | "below_min_tvl" | "price_outlier" | null };
 
 /**
  * Flags pools whose price cannot be trusted: an empty side, a dust reserve on
- * either side, or a TVL under the quote token's minimum. The pool stays
- * listed; the UI decides how to mark or hide it.
+ * either side, a TVL under the quote token's minimum, or a price far from the
+ * reference prices set by deeper pools (`priceOutlier`, from
+ * indexer/token-pricing.ts poolPriceCheck). The pool stays listed; the UI
+ * decides how to mark or hide it.
  */
-export function liquidityStatus(pool: PoolReserves, tvlInQuote: string | null, minTvl: string | null): LiquidityStatus {
+export function liquidityStatus(pool: PoolReserves, tvlInQuote: string | null, minTvl: string | null, priceOutlier = false): LiquidityStatus {
   if (!/^\d+$/.test(pool.reserveA) || !/^\d+$/.test(pool.reserveB)) return { lowLiquidity: true, reason: "empty" };
   const reserveA = BigInt(pool.reserveA);
   const reserveB = BigInt(pool.reserveB);
   if (reserveA === BigInt(0) || reserveB === BigInt(0)) return { lowLiquidity: true, reason: "empty" };
   if (reserveA < dustThreshold(pool.decimalsA) || reserveB < dustThreshold(pool.decimalsB)) return { lowLiquidity: true, reason: "dust_reserve" };
   if (tvlInQuote !== null && minTvl !== null && compareDecimal(tvlInQuote, minTvl) < 0) return { lowLiquidity: true, reason: "below_min_tvl" };
+  if (priceOutlier) return { lowLiquidity: true, reason: "price_outlier" };
   return { lowLiquidity: false, reason: null };
+}
+
+/** Exact price: `num` base units of token B per `den` base units of token A. */
+export type BaseRatio = { num: bigint; den: bigint };
+
+/**
+ * Pool value in the quote token, display units, with the base side valued at
+ * a reference price (token B base units per token A base unit) instead of the
+ * pool's own price. Used for a pool whose own price is an outlier: its TVL is
+ * then what it really holds, not twice its quote side.
+ */
+export function poolTvlAtReference(pool: PoolReserves, referenceBPerA: BaseRatio) {
+  const { base, quote, quoteDecimals } = sides(pool);
+  if (!/^\d+$/.test(base) || !/^\d+$/.test(quote) || quoteDecimals > PRICE_SCALE) return null;
+  if (referenceBPerA.num <= BigInt(0) || referenceBPerA.den <= BigInt(0)) return null;
+  const baseInQuote = pool.quoteSide === "b"
+    ? (BigInt(base) * referenceBPerA.num) / referenceBPerA.den
+    : (BigInt(base) * referenceBPerA.den) / referenceBPerA.num;
+  return toDisplayUnits((BigInt(quote) + baseInQuote).toString(), quoteDecimals);
 }
 
 /** Market math on stored values; a value it cannot read exactly becomes null instead of failing the response. */
@@ -344,6 +366,8 @@ export type PairInput = {
   volumeQuote24h: string | null;
   quoteSide: QuoteSide;
   minTvl: string | null;
+  /** The pool's price against the reference prices of its tokens (indexer/token-pricing.ts). */
+  priceCheck?: { outlier: boolean; referenceBPerA: BaseRatio | null } | null;
 };
 
 /**
@@ -376,7 +400,12 @@ export function pairFigures(input: PairInput) {
   };
   const priceQuote = exact(() => priceInQuote(input.priceBPerA, input.quoteSide));
   const priceQuote24hAgo = exact(() => priceInQuote(input.price24hAgoBPerA, input.quoteSide));
-  const tvlQuote = exact(() => poolTvlInQuote(reserves, priceQuote));
+  // An outlier pool's own price would double its quote side into the TVL: value its base side at the reference instead.
+  const outlier = input.priceCheck?.outlier === true;
+  const reference = input.priceCheck?.referenceBPerA ?? null;
+  const tvlQuote = outlier && reference
+    ? exact(() => poolTvlAtReference(reserves, reference))
+    : exact(() => poolTvlInQuote(reserves, priceQuote));
   return {
     decimalsKnown: true,
     priceQuote,
@@ -386,7 +415,7 @@ export function pairFigures(input: PairInput) {
     spotPriceBPerA: exact(() => spotPriceInQuote({ ...reserves, quoteSide: "b" })),
     volumeQuote24h: input.volumeQuote24h,
     tvlQuote,
-    liquidity: liquidityStatus(reserves, tvlQuote, input.minTvl),
+    liquidity: liquidityStatus(reserves, tvlQuote, input.minTvl, outlier),
   };
 }
 

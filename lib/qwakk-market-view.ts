@@ -11,7 +11,7 @@ import type { SearchEntry } from "./qwakk-search";
 
 type Num = string | number | null | undefined;
 
-export type LowLiquidityReason = "empty" | "dust_reserve" | "below_min_tvl" | "unknown_decimals";
+export type LowLiquidityReason = "empty" | "dust_reserve" | "below_min_tvl" | "unknown_decimals" | "price_outlier";
 
 /** The `/markets` row and `/pools/:id` pool fields this module reads. */
 export type QuoteMarket = {
@@ -53,7 +53,10 @@ function finite(value: Num) {
   return Number.isFinite(number) ? number : null;
 }
 
-/** The latest price in quote per base: the last trade, else the spot price from reserves. */
+/**
+ * The latest price in quote per base: the pool price right after the last
+ * trade (the indexer's candle close), else the spot price from reserves.
+ */
 export function marketPrice(market: QuoteMarket) {
   const value = finite(market.price_quote) ?? finite(market.spot_price_quote);
   return value !== null && value > 0 ? value : null;
@@ -123,8 +126,61 @@ export function lowLiquidityCopy(reason: string | null | undefined) {
       return "This pool holds very little value, so a small trade can move its price a lot.";
     case "unknown_decimals":
       return "Qwakk cannot confirm how many decimals one of these tokens uses, so this pool's price cannot be shown reliably.";
+    case "price_outlier":
+      return "This pool's price is far from what deeper pools pay for the same tokens, so Qwakk does not use it to value anything.";
     default:
       return "This pool holds very little liquidity, so its price is not reliable.";
+  }
+}
+
+export type LowLiquidityNotice = {
+  /** Warning heading on the pool page. */
+  heading: string;
+  /** Warning text: the reason, then what Qwakk does about it. */
+  detail: string;
+  /** Short line under "Not shown" where the price would be. */
+  priceNote: string;
+  /** Why the pool has no chart. */
+  chartNote: string;
+};
+
+/**
+ * Everything the pool page and the swap chart say about a flagged pool, per
+ * indexer reason, so a pool with plenty of liquidity but an off price is
+ * never called thin.
+ */
+export function lowLiquidityNotice(reason: string | null | undefined): LowLiquidityNotice {
+  const why = lowLiquidityCopy(reason);
+  switch (reason) {
+    case "empty":
+    case "dust_reserve":
+      return {
+        heading: "This pool is too thin to trade",
+        detail: `${why} Its price is left out of the pool lists until it holds real liquidity.`,
+        priceNote: "Too little liquidity",
+        chartNote: "No chart for this pool: it holds too little to give a meaningful price.",
+      };
+    case "price_outlier":
+      return {
+        heading: "Price far off from deeper pools",
+        detail: `${why} Its price is left out of the pool lists until it lines up again. A swap here fills at this pool's own price, so check the quote before you confirm.`,
+        priceNote: "Far off from deeper pools",
+        chartNote: "No chart for this pool: its price is far off from deeper pools.",
+      };
+    case "unknown_decimals":
+      return {
+        heading: "Token decimals not confirmed",
+        detail: `${why} Its price is left out of the pool lists until the decimals are confirmed.`,
+        priceNote: "Decimals not confirmed",
+        chartNote: "No chart for this pool: one token's decimals are not confirmed.",
+      };
+    default:
+      return {
+        heading: "Low-liquidity pool",
+        detail: `${why} Its price is left out of the pool lists until it holds real liquidity.`,
+        priceNote: "Too little liquidity",
+        chartNote: "No chart for this pool: it holds too little to give a meaningful price.",
+      };
   }
 }
 

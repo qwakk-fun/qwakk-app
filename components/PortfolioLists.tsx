@@ -4,7 +4,7 @@ import Link from "next/link";
 import { ArrowDownLeft, ArrowLeftRight, ArrowUpRight, ChevronRight, Droplets, ExternalLink, Layers, Send, Wallet } from "lucide-react";
 import { formatUsdCompact, formatUsdPrice } from "../lib/qor-price";
 import { explorerTxUrl } from "../lib/qwakk-network";
-import { formatQor, formatQorPerToken, formatTokenAmount, groupDigits } from "../lib/qwakk-pnl-display";
+import { CAPPED_VALUE_HINT, CAPPED_VALUE_TAG, formatQor, formatQorPerToken, formatTokenAmount, groupDigits } from "../lib/qwakk-pnl-display";
 import { formatPoolShare } from "../lib/qwakk-portfolio";
 import { formatVisibleAmount } from "../lib/qwakk-assets";
 import { FaucetHint } from "./FaucetHint";
@@ -23,6 +23,8 @@ export type TokenRow = {
   qorPerToken: string | null;
   lowLiquidity: boolean;
   uqor: bigint | null;
+  /** `uqor` is capped at what the token's pool can pay out, below price times amount. */
+  valueCapped?: boolean;
   sendable: boolean;
 };
 
@@ -85,7 +87,7 @@ export function TokensPanel({ rows, loading, error, qorUsd, sendEnabled, onSend,
         <span className="pf-price num hide-sm">{price ?? <span className="subtle">No price yet</span>}</span>
         <span className="pf-amount">
           <b className="num">{formatTokenAmount(row.amount, row.decimals)}</b>
-          <small className={`num${row.uqor === null && !isQor ? " is-muted" : ""}`}>{worth ?? ""}</small>
+          <small className={`num${row.uqor === null && !isQor ? " is-muted" : ""}`}>{worth ?? ""}{row.valueCapped && row.uqor !== null && <span className="low-tag" title={CAPPED_VALUE_HINT}>{CAPPED_VALUE_TAG}</span>}</small>
         </span>
         <span className="pf-row-action">
           {row.sendable && sendEnabled !== null && <button type="button" className="pf-send-btn" onClick={() => onSend(row.denom)} disabled={sendEnabled !== true} title={sendEnabled === true ? undefined : sendEnabled} aria-label={`Send ${row.symbol}`}>

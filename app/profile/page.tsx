@@ -22,7 +22,7 @@ import { useWalletNetwork } from "../../components/useWalletNetwork";
 import { formatBaseAmount } from "../../lib/qwakk-assets";
 import { formatUsdCompact } from "../../lib/qor-price";
 import { formatPnlPercent, formatQor, formatSignedQor, pnlTone } from "../../lib/qwakk-pnl-display";
-import { allocation, compareHoldings, formatBps, portfolioTotal, tokenValueUqor } from "../../lib/qwakk-portfolio";
+import { allocation, capValueUqor, compareHoldings, formatBps, portfolioTotal, tokenValueUqor } from "../../lib/qwakk-portfolio";
 import { isSendableDenom } from "../../lib/qwakk-send-action";
 
 type Balance = { denom: string; amount: string };
@@ -173,6 +173,9 @@ export default function Profile() {
       const isQor = balance.denom === "uqor";
       // Low-liquidity prices stay out of the value, like in profit and loss.
       const usable = price && !price.lowLiquidity ? price.qorPerToken : null;
+      const marked = isQor ? null : tokenValueUqor(balance.amount, asset.decimals, usable);
+      // Never above what the price route can pay out, like in profit and loss.
+      const capped = capValueUqor(marked, price?.maxValueUqor);
       return {
         denom: balance.denom,
         symbol: asset.symbol,
@@ -181,7 +184,8 @@ export default function Profile() {
         amount: balance.amount,
         qorPerToken: price?.qorPerToken ?? null,
         lowLiquidity: price?.lowLiquidity === true,
-        uqor: isQor ? BigInt(balance.amount) : tokenValueUqor(balance.amount, asset.decimals, usable),
+        uqor: isQor ? BigInt(balance.amount) : capped,
+        valueCapped: marked !== null && capped !== null && capped < marked,
         sendable: isSendableDenom(balance.denom),
       };
     })

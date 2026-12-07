@@ -118,6 +118,27 @@ table, are no longer written or served, and `interval=6h` answers 400.
 ## Endpoints
 
 - `GET /markets`: every pool with quote-oriented prices, volume, TVL and `low_liquidity`.
+  `low_liquidity_reason` is `unknown_decimals`, `empty`, `dust_reserve`,
+  `below_min_tvl` or `price_outlier`. `price_outlier`: the pool's own price is
+  more than 2x away (either way) from the reference prices of its tokens (see
+  Reference prices below). Its `price_quote` stays the pool's real price, and
+  its `tvl_quote` values the base side at the reference price instead of
+  doubling the quote side. A pool that is part of a token's reference route
+  is never judged against itself.
+
+  Reference prices (`indexer/token-pricing.ts`, shared by `/markets`,
+  `/pools/:id` and `/pnl`): a token's QOR price comes from a route, either a
+  direct token/QOR pool or one pool into a hub token plus that hub's own
+  direct QOR pool. Each pool contributes its price after its last trade (the
+  reserves right after that swap; the execution price only for swaps indexed
+  before post-swap reserves were stored), else its reserves (constant product
+  only). Among routes that can pay out at least 5 QOR (half
+  of QOR's 10 QOR minimum TVL) and have no dust side, the one holding the most
+  of the token (in the token's own base units) is the reference. Depth is
+  counted in the token, never at a pool's own price, so a crumb of a token
+  next to a lot of QOR cannot win, and a pile of a token next to a crumb of
+  QOR cannot pay out the minimum. A hub is used only when its direct QOR pool
+  is also its own reference. No route deep enough: the token is unpriced.
 - `GET /pools/:id?interval=1m|5m|1h|4h|1d`: one pool, its candles (`candles` B per A, `quote_candles` quote per base) and its latest 60 swaps.
 - `GET /positions/:address`: the address's open LP positions from indexed data:
 
@@ -195,8 +216,9 @@ table, are no longer written or served, and `interval=6h` answers 400.
       "averageCostQor": "1",
       "unknownCostAmount": "0",
       "untrackedOutflowAmount": "0",
-      "price": { "qorPerToken": "1.5", "poolId": "2", "source": "last_trade", "lowLiquidity": false },
+      "price": { "qorPerToken": "1.5", "poolId": "2", "route": ["2"], "source": "last_trade", "lowLiquidity": false, "maxValueUqor": "45533143685" },
       "valueUqor": "300000000",
+      "valueCapped": false,
       "unrealizedPnlUqor": "100000000",
       "unrealizedPnlPercent": "50",
       "realizedPnlUqor": "50000000",
@@ -227,16 +249,28 @@ table, are no longer written or served, and `interval=6h` answers 400.
     not have been low liquidity at the time, judged on its last snapshot at or
     before the swap (no snapshot: not usable). With neither side usable, the
     bought side gets unknown cost and the sold side unknown proceeds.
-  - A token's QOR pool is one pairing it with QOR that is not low liquidity
-    (the markets page rule: unknown decimals, an empty or dust side, or TVL
-    under 10 QOR), then the one holding the most QOR now. The current price is
-    that pool's last trade, else its reserves (`price.source`), as on the
-    markets page.
-  - `price.lowLiquidity: true` means only low-liquidity QOR pools exist for
-    the token. The price is returned for display only and is NOT used:
+  - When both sides of such a swap have a QOR pool price with known reserves,
+    the side whose pool was deeper on its scarce side wins: each pool's token
+    reserve is valued at the price the other side implies, and the smaller of
+    that and its QOR reserve is its depth. A swap's value never exceeds the
+    QOR its pricing pool held then.
+  - For past swaps, a token's QOR pool is one pairing it with QOR that is not
+    low liquidity (the markets page reserve rules: unknown decimals, an empty
+    or dust side, or TVL under 10 QOR), then the one holding the most of the
+    token.
+  - The current price is the token's reference price (see Reference prices
+    under `GET /markets`). `price.poolId` is the first pool of the route and
+    `price.route` every pool from the token to QOR; `price.source` is
+    `last_trade` when every pool on the route priced from its last trade.
+  - `price.maxValueUqor`: the most QOR the route can pay out. `valueUqor` is
+    never above it (`valueCapped: true` when the cap applied, and the
+    known-cost part is capped pro rata), so a holding is never worth more QOR
+    than the market behind its price holds.
+  - `price.lowLiquidity: true` means the token has routes but none deep
+    enough. The best one is returned for display only and is NOT used:
     `valueUqor`, `unrealizedPnlUqor` and `unrealizedPnlPercent` are `null`, the
     token is left out of every total and counts in `totals.unpricedTokens`.
-    No QOR pool, or unknown decimals: `price` is `null`, same treatment.
+    No route at all, or unknown decimals: `price` is `null`, same treatment.
   - Selling takes from the known-cost and unknown-cost parts of the position
     in proportion. Realized PnL is booked only on the known-cost part with
     known proceeds; the rest is `realizedUnknownAmount`, including units sold
@@ -347,11 +381,36 @@ Responses (amounts are base units of the reward token, as strings):
   `warming_up`, `not_earning` or `excluded`; `estimatedAmount` splits the full
   budget by the shares so far and changes until the epoch is finalized.
 
+## Candle prices
+
+Candles, the `/markets` price and its 24h change chart the pool price right
+after each swap, read from the pool's reserves at the swap's block height
+(`indexer/swap-spot.ts`). A swap's execution price (`swaps.price_b_per_a`)
+carries the 30 bps pool fee and its own slippage, so it prints above the pool
+after a buy and below it after a sell; it stays on every swap for the trade
+list, cost basis, PnL and points. Each swap stores `reserve_a_after`,
+`reserve_b_after`, `spot_price_b_per_a` and `spot_source`:
+
+- `reserves`: exact. One read per pool and block at the block height; earlier
+  swaps of the same block are walked back from the block-end reserves using
+  the event's `protocol_fee` (the burned part that leaves the pool).
+- `block_end`: a swap before a liquidity event of the same pool in the same
+  block gets the block-end reserves.
+- `fee_adjusted`: the height read failed after two retries (pruned state,
+  gateway down) or the pool is not constant product. The execution price with
+  the swap fee taken out is used. Indexing never waits on the read.
+- NULL: swaps indexed before these columns. They chart at their execution
+  price until `rebuild-candles.ts --spot` fills them.
+
 ## Rebuilding candles
 
 When a token's decimals change, affected pools are listed in
 `indexer_state.stale_candle_pools`. `rebuild-candles.ts` rebuilds their swap
 prices and candles from raw swaps; see its header. It is never run automatically.
+With `--spot` it first reads post-swap reserves from the chain for swaps that
+have none (or only the fee-adjusted fallback), then rebuilds the candles from
+them. It is a dry run unless `--apply` is given, and `--apply` is safe while
+the indexer runs (each pool is rewritten under a table lock).
 It refuses to run when `QWAKK_NETWORK` does not match the database's
 `indexer_state.chain_id`, or when the database has no label and
 `--assume-chain-id` is not given.
